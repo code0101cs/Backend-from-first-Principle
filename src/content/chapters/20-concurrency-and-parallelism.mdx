@@ -375,6 +375,35 @@ def fetch_user_data_machine(user_id):
     return step
 ```
 
+```js title="the same state machine in JavaScript, where promises make it literal"
+// Conceptual state machine representation
+const fetchUserDataMachine = (userId) => {
+  let state = 0;
+  let user;
+  let orders;
+
+  const step = (result) => {
+    switch (state) {
+      case 0:
+        state = 1;
+        // Start the IO, step() runs again when it completes
+        return db.getUser(userId).then(step);
+
+      case 1:
+        user = result;
+        state = 2;
+        return db.getOrders(userId).then(step);
+
+      case 2:
+        orders = result;
+        return { user, orders };
+    }
+  };
+
+  return step();
+};
+```
+
 <Diagram caption="Fig 6, Each await is a state transition; the event loop runs other work in between">
 <svg viewBox="0 0 700 180" xmlns="http://www.w3.org/2000/svg"><text x="350" y="18" font-family="var(--font-diagram-mono)" font-size="10" fill="var(--dg-ink-3)" text-anchor="middle" letter-spacing="0.1em">ASYNC FUNCTION AS STATE MACHINE</text><circle cx="100" cy="90" r="35" fill="var(--dg-accent-tint)" stroke="var(--dg-accent)" stroke-width="2"></circle><text x="100" y="85" font-family="var(--font-diagram-mono)" font-size="10" fill="var(--dg-accent)" text-anchor="middle" font-weight="600">State 0</text><text x="100" y="100" font-family="var(--font-ui)" font-size="8" fill="var(--dg-ink-3)" text-anchor="middle">get&#95;user()</text><line x1="138" y1="90" x2="212" y2="90" stroke="var(--dg-ink)" stroke-width="1.5" marker-end="url(#arr4)"></line><text x="175" y="80" font-family="var(--font-diagram-mono)" font-size="7.5" fill="var(--dg-ink-3)" text-anchor="middle">await</text><text x="175" y="112" font-family="var(--font-ui)" font-size="7.5" fill="var(--dg-warn)" text-anchor="middle" font-style="italic">event loop is</text><text x="175" y="122" font-family="var(--font-ui)" font-size="7.5" fill="var(--dg-warn)" text-anchor="middle" font-style="italic">free here</text><circle cx="250" cy="90" r="35" fill="var(--dg-info-tint)" stroke="var(--dg-info)" stroke-width="2"></circle><text x="250" y="85" font-family="var(--font-diagram-mono)" font-size="10" fill="var(--dg-info)" text-anchor="middle" font-weight="600">State 1</text><text x="250" y="100" font-family="var(--font-ui)" font-size="8" fill="var(--dg-ink-3)" text-anchor="middle">get&#95;orders()</text><line x1="288" y1="90" x2="362" y2="90" stroke="var(--dg-ink)" stroke-width="1.5" marker-end="url(#arr4)"></line><text x="325" y="80" font-family="var(--font-diagram-mono)" font-size="7.5" fill="var(--dg-ink-3)" text-anchor="middle">await</text><text x="325" y="112" font-family="var(--font-ui)" font-size="7.5" fill="var(--dg-warn)" text-anchor="middle" font-style="italic">event loop is</text><text x="325" y="122" font-family="var(--font-ui)" font-size="7.5" fill="var(--dg-warn)" text-anchor="middle" font-style="italic">free here</text><circle cx="400" cy="90" r="35" fill="var(--dg-ok-tint)" stroke="var(--dg-ok)" stroke-width="2"></circle><text x="400" y="85" font-family="var(--font-diagram-mono)" font-size="10" fill="var(--dg-ok)" text-anchor="middle" font-weight="600">State 2</text><text x="400" y="100" font-family="var(--font-ui)" font-size="8" fill="var(--dg-ink-3)" text-anchor="middle">return result</text><line x1="438" y1="90" x2="500" y2="90" stroke="var(--dg-ink)" stroke-width="1.5" marker-end="url(#arr4)"></line><rect x="503" y="75" width="55" height="30" rx="15" fill="var(--dg-ok-surface)"></rect><text x="530" y="95" font-family="var(--font-ui)" font-size="10" fill="var(--dg-ink)" text-anchor="middle" font-weight="600">Done</text><text x="350" y="165" font-family="var(--font-prose)" font-size="11" fill="var(--dg-ink)" text-anchor="middle">Between each state, the event loop is free to execute other tasks</text></svg>
 </Diagram>
@@ -812,6 +841,37 @@ func main() {
 }
 ```
 
+```js title="counter.mjs / the same idea in Node: one worker owns the counter"
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
+import { once } from 'node:events';
+
+if (isMainThread) {
+  const counter = new Worker(new URL(import.meta.url));
+
+  // Send +1 a thousand times through the message channel
+  for (let i = 0; i < 1000; i++) {
+    counter.postMessage(1);
+  }
+
+  counter.postMessage('done');
+
+  const [result] = await once(counter, 'message');
+  console.log(result); // 1000, no race condition, no mutex needed
+} else {
+  let total = 0;
+
+  parentPort.on('message', (msg) => {
+    if (msg === 'done') {
+      parentPort.postMessage(total);
+      parentPort.close();
+      return;
+    }
+
+    total += msg; // Only this worker modifies total
+  });
+}
+```
+
 ### The async lock: a different lock for a different yield point
 
 A threading lock BLOCKS the thread that waits on it, which in async code means blocking the whole event loop and everything else it was running. Async runtimes therefore ship a second lock that suspends only the waiting task. Using the wrong one is a classic deadlock: `threading.Lock` inside a coroutine will stop the loop that was supposed to release it.
@@ -841,6 +901,31 @@ async def main():
     print(balance)                      # 0, not -100
 
 asyncio.run(main())
+```
+
+```js title="async-lock.mjs / Node has no built-in async lock, a promise chain is enough"
+import { setTimeout as sleep } from 'node:timers/promises';
+
+let balance = 100;
+let tail = Promise.resolve();
+
+// Each caller waits for the one before it, only the task is suspended
+const withLock = (fn) => {
+  const run = tail.then(fn);
+  tail = run.catch(() => {}); // a failed task must not block the queue
+  return run;
+};
+
+const withdraw = (amount) => withLock(async () => {
+  if (balance >= amount) {
+    await sleep(10); // Simulate I/O yielding control to event loop
+    balance -= amount;
+  }
+});
+
+// Now safe, second withdraw waits for the lock
+await Promise.all([withdraw(100), withdraw(100)]);
+console.log(balance); // 0, not -100
 ```
 
 <Callout type="info" title="Reference">

@@ -1745,6 +1745,241 @@ func main() {
 }
 ```
 
+JavaScript
+
+```js
+// The same "tasks" REST API in JavaScript, using only Node's built-in http module.
+//
+//   Run:   node tasks.mjs
+//   Then:  curl "http://localhost:8080/v1/tasks?limit=5&sortBy=title&sortOrder=asc&done=false"
+import http from 'node:http';
+
+// ---------- Store (in memory; Node runs this on one thread, so no lock) ----------
+
+const tasks = new Map();
+let nextId = 1;
+
+const createTask = (title, done) => {
+  const task = { id: nextId++, title, done, createdAt: new Date().toISOString() };
+  tasks.set(task.id, task);
+  return task;
+};
+
+// ---------- HTTP helpers ----------
+
+const writeJSON = (res, status, body) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+};
+
+const writeError = (res, status, msg) => writeJSON(res, status, { error: msg });
+
+// Returns the parsed body, or undefined when it is not valid JSON
+const readJSON = async (req) => {
+  let raw = '';
+
+  for await (const chunk of req) {
+    raw += chunk;
+  }
+
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+};
+
+// Missing -> the default, bad -> NaN
+const positiveInt = (raw, def) => {
+  if (!raw) {
+    return def;
+  }
+
+  return /^\d+$/.test(raw) && Number(raw) > 0 ? Number(raw) : NaN;
+};
+
+// ---------- List endpoint: pagination, sorting, filtering (sec 6) ----------
+
+// An allowlist, clients may only sort by these
+const SORTABLE = ['id', 'title', 'createdAt'];
+
+const handleList = (res, q) => {
+  let list = [...tasks.values()];
+
+  // Filtering
+  const done = q.get('done');
+
+  if (done && done !== 'true' && done !== 'false') {
+    return writeError(res, 400, "query param 'done' must be true or false");
+  }
+
+  if (done) {
+    list = list.filter((t) => t.done === (done === 'true'));
+  }
+
+  const title = (q.get('title') || '').trim().toLowerCase();
+
+  if (title) {
+    list = list.filter((t) => t.title.toLowerCase().includes(title));
+  }
+
+  // Sorting, sane defaults: createdAt, descending
+  const sortBy = q.get('sortBy') || 'createdAt';
+  const sortOrder = q.get('sortOrder') || 'desc';
+
+  if (!SORTABLE.includes(sortBy)) {
+    return writeError(res, 400, "query param 'sortBy' must be one of: id, title, createdAt");
+  }
+
+  if (sortOrder !== 'asc' && sortOrder !== 'desc') {
+    return writeError(res, 400, "query param 'sortOrder' must be 'asc' or 'desc'");
+  }
+
+  const key = (t) => (sortBy === 'title' ? t.title.toLowerCase() : t[sortBy]);
+  const dir = sortOrder === 'asc' ? 1 : -1;
+
+  list.sort((a, b) => {
+    if (key(a) === key(b)) {
+      return (a.id - b.id) * dir; // tie-break, so pages never shuffle
+    }
+    return (key(a) < key(b) ? -1 : 1) * dir;
+  });
+
+  // Pagination
+  const page = positiveInt(q.get('page'), 1);
+  const asked = positiveInt(q.get('limit'), 10);
+
+  if (!page) {
+    return writeError(res, 400, "query param 'page' must be a positive integer");
+  }
+
+  if (!asked) {
+    return writeError(res, 400, "query param 'limit' must be a positive integer");
+  }
+
+  const limit = Math.min(asked, 100); // cap the page size
+  const start = (page - 1) * limit;
+
+  // A page past the end is an EMPTY array with 200, never a 404 (sec 7)
+  return writeJSON(res, 200, {
+    data: list.slice(start, start + limit),
+    pagination: {
+      page,
+      limit,
+      totalItems: list.length,
+      totalPages: Math.ceil(list.length / limit),
+    },
+  });
+};
+
+// ---------- Routing: method + path -> handler ----------
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const [, version, resource, rawId, extra] = url.pathname.split('/');
+
+  // Health check stays unversioned
+  if (req.method === 'GET' && url.pathname === '/healthz') {
+    return writeJSON(res, 200, { status: 'ok' });
+  }
+
+  if (version !== 'v1' || resource !== 'tasks' || extra !== undefined) {
+    return writeError(res, 404, 'not found');
+  }
+
+  // Collection: /v1/tasks
+  if (rawId === undefined) {
+    if (req.method === 'GET') {
+      return handleList(res, url.searchParams);
+    }
+
+    if (req.method === 'POST') {
+      const body = await readJSON(req);
+
+      if (!body) {
+        return writeError(res, 400, 'invalid JSON body');
+      }
+
+      if (typeof body.title !== 'string' || !body.title) {
+        return writeError(res, 400, 'title is required');
+      }
+
+      return writeJSON(res, 201, createTask(body.title, false));
+    }
+
+    return writeError(res, 405, 'method not allowed');
+  }
+
+  // Single resource: /v1/tasks/{id}
+  const id = positiveInt(rawId, NaN);
+
+  if (!id) {
+    return writeError(res, 400, 'invalid id');
+  }
+
+  if (req.method === 'GET') {
+    const task = tasks.get(id);
+    return task ? writeJSON(res, 200, task) : writeError(res, 404, 'task not found');
+  }
+
+  if (req.method === 'PUT') {
+    const body = await readJSON(req);
+
+    if (!body) {
+      return writeError(res, 400, 'invalid JSON body');
+    }
+
+    if (typeof body.title !== 'string' || !body.title) {
+      return writeError(res, 400, 'title is required');
+    }
+
+    const task = tasks.get(id);
+
+    if (!task) {
+      return writeError(res, 404, 'task not found');
+    }
+
+    task.title = body.title;
+    task.done = body.done === true;
+    return writeJSON(res, 200, task);
+  }
+
+  if (req.method === 'DELETE') {
+    if (!tasks.delete(id)) {
+      return writeError(res, 404, 'task not found');
+    }
+
+    res.writeHead(204);
+    return res.end();
+  }
+
+  return writeError(res, 405, 'method not allowed');
+});
+
+// Seed enough varied data to exercise pagination/sorting/filtering
+const seed = [
+  ['Learn Node', true],
+  ['Build a REST API', true],
+  ['Add pagination', false],
+  ['Add sorting', false],
+  ['Add filtering', false],
+  ['Write unit tests', false],
+  ['Add request logging', false],
+  ['Write API docs', false],
+  ['Set up CI pipeline', false],
+  ['Dockerize the service', false],
+  ['Add authentication', false],
+  ['Deploy to staging', false],
+];
+
+seed.forEach(([title, done]) => createTask(title, done));
+
+server.requestTimeout = 10_000;
+server.listen(8080, () => {
+  console.log('listening on http://localhost:8080  (try /v1/tasks)');
+});
+```
+
 ### What the code implements
 
 One file, three clean layers, the same shape every real service grows from. Read from the bottom up, each layer only knows about the one beneath it.

@@ -95,6 +95,26 @@ def test_discount_applies_percentage():
     assert total == 180
 ```
 
+JavaScript
+
+```js
+// Node's built-in runner discovers files named *.test.js, no install needed.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+test('discount applies percentage', () => {
+  // Arrange, set up inputs (and any doubles)
+  const cart = { subtotal: 200 };
+  const coupon = { percent: 10 };
+
+  // Act, the ONE operation under test
+  const total = applyDiscount(cart, coupon);
+
+  // Assert, a failure prints actual vs expected automatically
+  assert.equal(total, 180);
+});
+```
+
 #### What makes an assertion good
 
 - **Test behavior, not implementation.** Assert the observable result (_the discount is applied_), not internal mechanics (_this private helper was called_). Implementation-coupled tests break on every refactor and defeat the whole purpose (sec 1, sec 20).
@@ -159,6 +179,23 @@ def test_accepts_valid_password():
     assert is_strong_password("longEnough9") is True  # meets all rules
 
 # Run:  pytest            (-v verbose, -k strong to filter by name)
+```
+
+JavaScript
+
+```js
+// The unit: pure logic, no I/O, trivially testable.
+const isStrongPassword = (p) => p.length >= 8 && /[0-9]/.test(p) && /[A-Z]/.test(p);
+
+test('rejects short password', () => {
+  assert.equal(isStrongPassword('short1A'), false); // 7 chars -> too short
+});
+
+test('accepts valid password', () => {
+  assert.equal(isStrongPassword('longEnough9'), true); // meets all rules
+});
+
+// Run:  node --test        (--test-name-pattern=short to filter by name)
 ```
 
 If a unit is hard to test, the design is the smell
@@ -236,6 +273,31 @@ def test_greet_sends_email():
     notifier.send.assert_called_once_with("a@x.com", "Hi Ada")
 ```
 
+JavaScript
+
+```js
+import { test, mock } from 'node:test';
+import assert from 'node:assert/strict';
+
+// The unit depends on injected collaborators (sec 6).
+const greet = async (repo, notifier, userId) => {
+  const user = await repo.findById(userId); // collaborator 1
+  await notifier.send(user.email, `Hi ${user.name}`); // collaborator 2 (the interaction)
+};
+
+test('greet sends email', async () => {
+  // STUB: returns a canned user
+  const repo = { findById: async () => ({ email: 'a@x.com', name: 'Ada' }) };
+  const notifier = { send: mock.fn() }; // records calls (acts as spy/mock)
+
+  await greet(repo, notifier, 'u1'); // act
+
+  // assert the INTERACTION happened exactly as expected
+  assert.equal(notifier.send.mock.callCount(), 1);
+  assert.deepEqual(notifier.send.mock.calls[0].arguments, ['a@x.com', 'Hi Ada']);
+});
+```
+
 Go tends to hand-write small doubles against an interface (explicit, no magic); Python's `unittest.mock` generates flexible doubles that both stub returns and record calls. Same concept, different ergonomics.
 
 Don't mock what you don't own
@@ -304,6 +366,36 @@ def test_place_rejects_invalid_total():
 # In production:  OrderService(postgres_repo), same code, real dependency.
 ```
 
+JavaScript
+
+```js
+// Accept the collaborator as a constructor argument, that parameter is the seam.
+class OrderService {
+  constructor(repo) { // injected, not created inside
+    this.repo = repo;
+  }
+
+  async place(order) {
+    if (order.total <= 0) {
+      throw new Error('invalid total'); // pure logic, easily tested
+    }
+
+    await this.repo.save(order);
+  }
+}
+
+test('place rejects invalid total', async () => {
+  // In tests: a FAKE in-memory repo (no real DB needed)
+  const saved = [];
+  const svc = new OrderService({ save: async (order) => saved.push(order) });
+
+  await assert.rejects(svc.place({ total: 0 }), /invalid total/);
+  assert.equal(saved.length, 0);
+});
+
+// In production:  new OrderService(postgresRepo), same code, real dependency.
+```
+
 Design for testability = good design
 
 DI, small interfaces, and separating pure logic from I/O aren't "test tricks", they're the same principles that make code modular and maintainable. A codebase that's easy to test is, almost by definition, well-structured. The test suite is a continuous design-quality signal.
@@ -362,6 +454,26 @@ def test_apply_discount(subtotal, percent, expected):
     assert got == expected
 
 # `pytest -k rounds-down` runs just one case; each shows up as its own test.
+```
+
+JavaScript
+
+```js
+// Each row is one case; the name shows up in the output.
+const cases = [
+  { name: 'ten-off-200', subtotal: 200, percent: 10, want: 180 },
+  { name: 'zero', subtotal: 100, percent: 0, want: 100 },
+  { name: 'full', subtotal: 100, percent: 100, want: 0 },
+  { name: 'rounds-down', subtotal: 99, percent: 10, want: 90 }, // boundary/edge case
+];
+
+for (const { name, subtotal, percent, want } of cases) {
+  test(`applyDiscount: ${name}`, () => {
+    assert.equal(applyDiscount({ subtotal }, { percent }), want);
+  });
+}
+
+// `node --test --test-name-pattern=rounds-down` runs just one case.
 ```
 
 <Callout type="info" title="Name every case">
@@ -450,6 +562,37 @@ def test_save_and_find(repo):
     assert got.email == "a@x.com"                   # round-trips correctly
 ```
 
+JavaScript
+
+```js
+import { before, after, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
+
+let pg;
+let repo;
+
+// Spin up a REAL Postgres once per file, then tear it down.
+before(async () => {
+  pg = await new PostgreSqlContainer('postgres:16').start(); // throwaway container
+  await runMigrations(pg.getConnectionUri()); // same schema as production
+  repo = new UserRepo(pg.getConnectionUri());
+});
+
+beforeEach(() => repo.truncateAll()); // keep tests independent (sec 8)
+
+after(async () => {
+  await repo.close();
+  await pg.stop();
+});
+
+test('save and find', async () => {
+  await repo.save({ id: 'u1', email: 'a@x.com' }); // act through REAL SQL
+  const got = await repo.findById('u1');
+  assert.equal(got.email, 'a@x.com'); // round-trips correctly
+});
+```
+
 Both isolate slow tests behind a flag/marker (Go build tags, pytest markers) so the millisecond unit suite stays fast and the heavier DB tests run on demand or in CI (sec 19).
 
 Test against the real engine, not a substitute
@@ -511,6 +654,29 @@ def test_create_user_returns_201():
 
 # FastAPI tip: override real dependencies with fakes via app.dependency_overrides
 # so the handler runs but the repo is in-memory, an integration test of the web layer.
+```
+
+JavaScript
+
+```js
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { createApp } from './app.js'; // builds the REAL Express app
+
+test('create user returns 201', async () => {
+  const app = createApp({ users: new FakeUserRepo() }); // real routes, fake repo (sec 6)
+
+  // Act: a real request through routing + handler + serialization
+  const resp = await request(app)
+    .post('/api/v1/users')
+    .send({ email: 'a@x.com', name: 'Ada' });
+
+  // Assert: on the real response, status, headers, body
+  assert.equal(resp.status, 201);
+  assert.match(resp.headers['content-type'], /^application\/json/);
+  assert.equal(resp.body.email, 'a@x.com');
+});
 ```
 
 <Callout type="info" title="Choose your blast radius">
@@ -659,6 +825,44 @@ def test_signup(temp_store):
 # Libraries like factory_boy / model_bakery scale this up for complex object graphs.
 ```
 
+JavaScript
+
+```js
+import { test, beforeEach, afterEach } from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+let dir;
+let store;
+
+// FIXTURE: a fresh store in its own temp folder for every test
+beforeEach(async () => {
+  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'));
+  store = new Store(dir);
+});
+
+// teardown, runs even if the test fails
+afterEach(async () => {
+  await store.close();
+  await fs.rm(dir, { recursive: true });
+});
+
+// A FACTORY: defaults + overrides, so tests state only what they care about.
+const makeUser = (overrides) => ({
+  id: 'u1',
+  email: 'default@x.com',
+  active: true,
+  ...overrides,
+});
+
+test('signup', async () => {
+  const user = makeUser({ email: 'ada@x.com' }); // only the relevant field is stated
+  await store.save(user);
+  // ...assert...
+});
+```
+
 Keep the relevant data visible
 
 The point of factories is to hide _irrelevant_ setup, not to hide the data a test depends on. If a test asserts something about a premium user, the word "premium" should appear _in that test_ (`make_user(tier="premium")`), not be buried in a shared fixture three files away. A reader should understand a test's premise without spelunking. Over-shared, opaque fixtures (the "mystery guest") make failures hard to diagnose and tests hard to trust.
@@ -743,6 +947,26 @@ def test_fetch_rate():
     assert client.usd_inr() == 83.2
 ```
 
+JavaScript
+
+```js
+// 1) Injected clock, deterministic time (mock.timers from node:test is an alternative).
+test('token expiry', () => {
+  const frozen = Date.UTC(2026, 0, 1, 12, 0);
+  const tok = makeToken({ now: () => frozen, ttl: 3600 }); // clock injected as a function
+
+  assert.equal(tok.expiresAt, frozen / 1000 + 3600);
+});
+
+// 2) Stub external HTTP by injecting fetch, no real network.
+test('fetch rate', async () => {
+  const fakeFetch = async () => Response.json({ usd_inr: 83.2 }); // canned response
+  const client = new RatesClient('https://api.rates.com', fakeFetch);
+
+  assert.equal(await client.usdInr(), 83.2);
+});
+```
+
 Determinism is non-negotiable
 
 A test must produce the same result on every run, on every machine, in any order. The instant real time, real randomness, or a real network sneaks in, you've planted a future flaky failure. Inject and control all three, it's the same DI seam from sec 6 applied to the three things that change on their own.
@@ -785,6 +1009,25 @@ def test_parse_event_perf(benchmark):
     assert result.type == "click"              # still assert correctness
 
 # Output reports min/mean/median/stddev; --benchmark-compare flags regressions.
+```
+
+JavaScript
+
+```js
+// npm install -D tinybench, it repeats the call until timing is stable.
+import { Bench } from 'tinybench';
+
+const payload = '{"type":"click","ts":1717000000}';
+const bench = new Bench({ time: 500 });
+
+bench.add('parseEvent', () => {
+  parseEvent(payload);
+});
+
+await bench.run();
+console.table(bench.table()); // ops/sec, mean latency, margin of error
+
+// Save the numbers from main and compare, that is how you catch REGRESSIONS.
 ```
 
 ```python title="load_test.js / a k6 load test (language-agnostic, hits the running service)"

@@ -227,6 +227,50 @@ def login():
     return resp
 ```
 
+JavaScript
+
+```js
+import crypto from 'node:crypto';
+import bcrypt from 'bcrypt';
+import express from 'express';
+import { createClient } from 'redis';
+
+const app = express();
+app.use(express.json());
+
+const rdb = createClient({ url: 'redis://localhost:6379' });
+await rdb.connect();
+
+const TTL = 15 * 60; // 15 minutes, in seconds
+
+// hash once at signup; store hash, never the password
+const hashPassword = (pw) => bcrypt.hash(pw, 10);
+
+// bcrypt.compare re-hashes with the stored salt, then compares
+const checkPassword = (hash, pw) => bcrypt.compare(pw, hash);
+
+const newSessionId = () => crypto.randomBytes(32).toString('hex'); // cryptographically random
+
+app.post('/login', async (req, res) => {
+  // ... look up user, await checkPassword(storedHash, req.body.password) ...
+  const user = { id: 'u_42', role: 'admin' };
+
+  const sid = newSessionId();
+  // store {sessionID -> userData} with a 15-minute TTL
+  await rdb.set(`sess:${sid}`, JSON.stringify(user), { EX: TTL });
+
+  res.cookie('sid', sid, {
+    httpOnly: true, // JS cannot read it
+    secure: true, // HTTPS only
+    sameSite: 'lax',
+    maxAge: TTL * 1000, // Express wants milliseconds
+    path: '/',
+  });
+
+  return res.json({ ok: true });
+});
+```
+
 ### Deep dive: how to actually store a password
 
 "Store the hash, not the password" is only half the rule. _Which_ hash, and what you mix into it, decides whether a leaked database is a minor incident or a catastrophe.
@@ -347,6 +391,44 @@ def verify_argon(encoded: str, pw: str) -> bool:
     if ph.check_needs_rehash(encoded):
         rehash_and_store(hash_argon(pw))
     return True
+```
+
+JavaScript
+
+```js
+import crypto from 'node:crypto';
+import argon2 from 'argon2';
+
+const PEPPER = process.env.PASSWORD_PEPPER; // secret, NOT in DB
+
+// cost parameters, tune so one hash ~250ms
+const COST = {
+  type: argon2.argon2id,
+  timeCost: 3, // iterations
+  memoryCost: 64 * 1024, // 64 MB, memory-hard
+  parallelism: 4,
+  hashLength: 32,
+};
+
+const peppered = (pw) => crypto.createHmac('sha256', PEPPER).update(pw).digest();
+
+// a random salt and the cost params are embedded in the returned string
+const hashArgon = (pw) => argon2.hash(peppered(pw), COST);
+
+const verifyArgon = async (encoded, pw) => {
+  const ok = await argon2.verify(encoded, peppered(pw)); // constant-time internally
+
+  if (!ok) {
+    return false;
+  }
+
+  // transparently upgrade old hashes when cost is raised
+  if (argon2.needsRehash(encoded, COST)) {
+    await rehashAndStore(await hashArgon(pw));
+  }
+
+  return true;
+};
 ```
 
 ## 05 JSON Web Tokens (JWT)
@@ -470,6 +552,32 @@ def is_revoked(rdb, jti_or_token: str) -> bool:
     return rdb.sismember("jwt:blacklist", jti_or_token)
 ```
 
+JavaScript
+
+```js
+import jwt from 'jsonwebtoken';
+
+const SECRET = process.env.JWT_SECRET;
+
+// mint a self-contained token carrying the claims
+const sign = (userId, role) => {
+  return jwt.sign(
+    { sub: userId, role }, // user id + role for authorization
+    SECRET,
+    { algorithm: 'HS256', expiresIn: '1h' } // iat is added for you
+  );
+};
+
+// verify signature + expiry; returns the claims, throws if invalid
+const verify = (token) => {
+  // algorithms is a whitelist -> stops "alg: none" attacks
+  return jwt.verify(token, SECRET, { algorithms: ['HS256'] });
+};
+
+// hybrid: after verify(), also check a revocation blacklist
+const isRevoked = (rdb, jti) => rdb.sIsMember('jwt:blacklist', jti);
+```
+
 ### Deep dive: signing, attacks, and refresh tokens
 
 #### HS256 vs RS256: symmetric vs asymmetric signing
@@ -560,6 +668,41 @@ def refresh(rdb, presented: str) -> str:
     new_refresh = secrets.token_hex(32)
     rdb.setex(f"rt:{new_refresh}", 14 * 24 * 3600, family)
     return new_refresh
+```
+
+JavaScript
+
+```js
+// Verify with a PUBLIC key, pinning RS256 (blocks alg:none & key confusion)
+const verifyRS256 = (token, publicKey) => {
+  return jwt.verify(token, publicKey, { algorithms: ['RS256'] }); // whitelist
+};
+
+const TWO_WEEKS = 14 * 24 * 3600;
+
+// Rotate a refresh token; detect reuse of an already-spent one.
+const refresh = async (rdb, presented) => {
+  const family = await rdb.getDel(`rt:${presented}`); // read + consume in one atomic step
+
+  if (!family) {
+    // not a live token, was it previously spent? -> theft
+    const spent = await rdb.get(`spent:${presented}`);
+
+    if (spent) {
+      await rdb.del(`family:${spent}`); // revoke the whole family
+      throw new Error('refresh reuse detected');
+    }
+
+    throw new Error('invalid refresh token');
+  }
+
+  await rdb.set(`spent:${presented}`, family, { EX: TWO_WEEKS }); // remember it
+
+  const newRefresh = crypto.randomBytes(32).toString('hex');
+  await rdb.set(`rt:${newRefresh}`, family, { EX: TWO_WEEKS });
+
+  return newRefresh;
+};
 ```
 
 ## 06 Cookies
@@ -656,6 +799,50 @@ def regenerate_session(old_sid: str) -> str:
     return new_sid
 ```
 
+JavaScript
+
+```js
+import crypto from 'node:crypto';
+
+// timingSafeEqual throws on different lengths, so check that first
+const safeEqual = (a, b) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+
+// Double-submit: compare the CSRF cookie against the header.
+// (req.cookies comes from the cookie-parser middleware)
+const checkCsrf = (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    return next();
+  }
+
+  const cookie = req.cookies.csrf || '';
+  const header = req.get('X-CSRF-Token') || '';
+
+  if (!cookie || !safeEqual(cookie, header)) {
+    return res.status(403).json({ error: 'forbidden' });
+  }
+
+  return next();
+};
+
+// Regenerate the session ID right after a successful login.
+const regenerateSession = async (oldSid) => {
+  const raw = await rdb.getDel(`sess:${oldSid}`); // kill the pre-login ID
+
+  if (!raw) {
+    throw new Error('no session to regenerate');
+  }
+
+  const newSid = crypto.randomBytes(32).toString('hex'); // brand-new value
+  await rdb.set(`sess:${newSid}`, raw, { EX: 15 * 60 });
+
+  return newSid;
+};
+```
+
 Part III / Types of Authentication
 
 ## 07 Stateful Authentication
@@ -720,6 +907,31 @@ def notes():
     return jsonify(owner=g.user["id"])
 ```
 
+JavaScript
+
+```js
+const requireSession = async (req, res, next) => {
+  const sid = req.cookies.sid;
+
+  if (!sid) {
+    return res.status(401).json({ error: 'authentication failed' });
+  }
+
+  const raw = await rdb.get(`sess:${sid}`); // null if missing/expired
+
+  if (!raw) {
+    return res.status(401).json({ error: 'authentication failed' });
+  }
+
+  req.user = JSON.parse(raw); // attach for later handlers
+  return next();
+};
+
+app.get('/notes', requireSession, (req, res) => {
+  return res.json({ owner: req.user.id });
+});
+```
+
 ## 08 Stateless Authentication
 
 The client sends email/username and password on the login request. The server checks authenticity; if correct, it generates a **signed JWT** using its own **secret key** (stored securely so it can both sign and verify). The token embeds the user's info, user ID, role, etc., and is returned to the client. On all later requests, the client identifies itself by sending the JWT, by convention in the `Authorization` header. The server extracts the token, verifies it with the secret, recovers the user ID, and on success completes the request; otherwise it returns **401 Unauthorized** or **403 Forbidden**.
@@ -775,6 +987,28 @@ def require_jwt(view):
         g.user = {"id": claims["sub"], "role": claims["role"]}
         return view(*args, **kwargs)
     return wrapper
+```
+
+JavaScript
+
+```js
+const requireJwt = (req, res, next) => {
+  const h = req.headers.authorization || '';
+
+  if (!h.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'authentication failed' });
+  }
+
+  try {
+    const claims = verify(h.slice('Bearer '.length));
+    // no store lookup, identity comes from the verified token
+    req.user = { id: claims.sub, role: claims.role };
+  } catch {
+    return res.status(401).json({ error: 'authentication failed' });
+  }
+
+  return next();
+};
 ```
 
 ## 09 Stateful vs Stateless: Choosing
@@ -873,6 +1107,33 @@ def require_api_key(view):
         g.client = client
         return view(*args, **kwargs)
     return wrapper
+```
+
+JavaScript
+
+```js
+import crypto from 'node:crypto';
+
+// Store only the HASH of issued keys (like passwords).
+const hashKey = (k) => crypto.createHash('sha256').update(k).digest('hex');
+
+const requireApiKey = async (req, res, next) => {
+  const hash = hashKey(req.get('X-API-Key') || '');
+  const client = await lookupClient(hash); // your DB lookup
+
+  if (!client) {
+    return res.status(401).json({ error: 'authentication failed' });
+  }
+
+  // check scopes, quota, expiry on `client` here
+  // both are sha256 hex, so the lengths match and timingSafeEqual is safe to call
+  if (!crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(client.keyHash))) {
+    return res.status(401).json({ error: 'authentication failed' });
+  }
+
+  req.client = client;
+  return next();
+};
 ```
 
 Part IV / OAuth & OpenID Connect
@@ -1049,6 +1310,39 @@ def exchange(code: str, verifier: str) -> dict:
     return resp.json()   # access_token, refresh_token, id_token, ...
 ```
 
+JavaScript
+
+```js
+import crypto from 'node:crypto';
+
+// Build the PKCE pair before redirecting the user.
+const newPkce = () => {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+};
+
+// Leg 2: exchange the code (send code_verifier, not the secret).
+const exchange = async (code, verifier) => {
+  const resp = await fetch('https://auth.example/token', {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: 'https://notes.app/callback',
+      client_id: 'note_app',
+      code_verifier: verifier,
+    }),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`token exchange failed: ${resp.status}`);
+  }
+
+  return resp.json(); // access_token, refresh_token, id_token, ...
+};
+```
+
 <Callout type="info" title="The gap OAuth left open">
 OAuth is excellent for **authorization** (delegating _what_ a client may do) but it did **not** solve **authentication** (proving _who_ the user is). Recall: authentication = identity (who are you, your name, your ID); authorization = permissions (what can you do). OAuth solved the latter via delegation, but not the former. That gap is what OpenID Connect fills.
 </Callout>
@@ -1165,6 +1459,24 @@ def dead_zone():
     return jsonify(notes=[...])
 ```
 
+JavaScript
+
+```js
+// requireRole runs AFTER an auth middleware that set req.user
+const requireRole = (...roles) => (req, res, next) => {
+  if (!roles.includes(req.user.role)) {
+    return res.status(403).json({ error: 'forbidden' }); // 403
+  }
+
+  return next();
+};
+
+// usage: only admins reach the dead-zone handler
+app.get('/admin/deadzone', requireJwt, requireRole('admin'), (req, res) => {
+  return res.json({ notes: [] });
+});
+```
+
 ### Deep dive: role hierarchy, ABAC, and beyond
 
 #### Where plain RBAC strains: role explosion
@@ -1237,6 +1549,29 @@ def can_edit(s: Subject, r: Resource, hour: int) -> bool:
 # usage inside a view, after auth populated the subject:
 # if not can_edit(subj, doc, datetime.now().hour):
 #     return jsonify(error="forbidden"), 403
+```
+
+JavaScript
+
+```js
+// Policy: can `subject` edit `resource`, given the environment?
+const canEdit = (subject, resource, hour) => {
+  if (resource.archived) {
+    return false;
+  }
+
+  const owns = subject.id === resource.ownerId;
+  const sameDept = subject.dept === resource.dept;
+  const businessHours = hour >= 9 && hour < 18;
+
+  // owner OR same-department editor, only in business hours
+  return (owns || (sameDept && subject.role === 'editor')) && businessHours;
+};
+
+// usage inside a handler, after auth populated the subject:
+// if (!canEdit(req.user, doc, new Date().getHours())) {
+//   return res.status(403).json({ error: 'forbidden' });
+// }
 ```
 
 ## 17 Error Messages & Timing Attacks
@@ -1323,6 +1658,39 @@ def authenticate(email: str, pw: str):
         elapsed = time.perf_counter() - start
         if elapsed < FLOOR:
             time.sleep(FLOOR - elapsed)
+```
+
+JavaScript
+
+```js
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const DUMMY_HASH = await bcrypt.hash('x', 10);
+const FLOOR = 250; // ms, equalize every path
+
+const authenticate = async (email, pw) => {
+  const start = performance.now();
+
+  try {
+    const user = await lookupByEmail(email);
+
+    // no such user: run a dummy hash so timing matches the valid path
+    const ok = await bcrypt.compare(pw, user ? user.hash : DUMMY_HASH);
+
+    if (!user || !ok) {
+      return { error: 'authentication failed' };
+    }
+
+    return { user }; // success: issue session / JWT
+  } finally {
+    // pad so all outcomes take ~the same wall-clock time
+    const elapsed = performance.now() - start;
+
+    if (elapsed < FLOOR) {
+      await sleep(FLOOR - elapsed);
+    }
+  }
+};
 ```
 
 ## 18 Debug Cheat-Sheet

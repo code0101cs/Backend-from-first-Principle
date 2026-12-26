@@ -8,6 +8,7 @@ import '@fontsource-variable/source-serif-4';
 import '@fontsource-variable/jetbrains-mono';
 import '../styles/tokens.css';
 import '../styles/base.css';
+import '../styles/motion.css';
 import Search from '../components/Search.astro';
 import InstallPrompt from '../components/InstallPrompt.astro';
 
@@ -66,6 +67,9 @@ const canonical = new URL(path, Astro.site);
   <slot />
   <Search />
   <InstallPrompt />
+  <script>
+    import '../scripts/motion.js';
+  </script>
   <!-- Register after load so the SW never competes with first paint or
        Pagefind bootstrap. Scope `/` so every chapter is controllable. -->
   <script is:inline>

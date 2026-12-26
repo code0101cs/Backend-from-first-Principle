@@ -256,6 +256,41 @@ def run_pipeline(raw: dict) -> CreateBook:
 # run_pipeline({"name": "The Hobbit"}) -> OK
 ```
 
+pipeline.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+// CreateBook is the SCHEMA. Each call in the chain = one rule:
+//   no .optional()  -> existence check (required)
+//   z.string()      -> type check
+//   .min / .max     -> constraint check
+const CreateBook = z.object({
+  name: z.string().min(5).max(100),
+});
+
+// Validate the decoded body in one call.
+// Returns the clean data, or throws a 400-ready error.
+const runPipeline = (raw) => {
+  const result = CreateBook.safeParse(raw);
+
+  if (!result.success) {
+    // reshape zod issues into clean strings
+    const messages = result.error.issues.map(
+      (issue) => `${issue.path.join('.')}: ${issue.message}`
+    );
+    throw Object.assign(new Error('validation failed'), { status: 400, messages });
+  }
+
+  return result.data;
+};
+
+// runPipeline({})                      -> 400, name is missing
+// runPipeline({ name: 0 })             -> 400, name is not a string
+// runPipeline({ name: 'ab' })          -> 400, name is under 5 chars
+// runPipeline({ name: 'The Hobbit' })  -> OK
+```
+
 Part II / The Four Types of Validation
 
 These are not a fixed taxonomy you must memorize, there can be more depending on requirements, but in practice four flavors cover almost everything you will meet while designing APIs. The real takeaway is a question you keep asking yourself: _how strict and how specific do I want to be with this data?_
@@ -361,6 +396,31 @@ class TypePayload(BaseModel):
 #             arrayField=["one","two"], boolField=False) -> OK
 ```
 
+type_validation.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+const TypePayload = z.object({
+  stringField: z.string(),
+  numberField: z.number(),
+  arrayField: z.array(z.string()), // recursive: EVERY element a string
+  boolField: z.boolean(),
+});
+
+// Strict: zod never converts a type unless you ask it to.
+//
+// TypePayload.safeParse({ stringField: 'x', numberField: 'x',
+//                         arrayField: 'x', boolField: 'x' })
+//   -> issues on numberField, arrayField and boolField
+//
+// arrayField: [1, 2]
+//   -> issues at the paths arrayField.0 and arrayField.1
+//
+// TypePayload.safeParse({ stringField: 'something', numberField: 10,
+//                         arrayField: ['one', 'two'], boolField: false }) -> OK
+```
+
 ## Syntactic Validation
 
 Here the type is already correct (a string) but the string must follow a **specific structural pattern**. The validation algorithm checks the _shape_ of the value:
@@ -463,6 +523,32 @@ class Contact(BaseModel):
 #         date="2025-11-05")  -> OK
 ```
 
+syntactic.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+// the shape AND a real calendar day: 2025-02-31 is rejected
+const isRealDate = (v) => {
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(v);
+};
+
+const Contact = z.object({
+  email: z.string().email(), // local @ domain.tld
+  phone: z.string().regex(/^\+?[0-9]{7,15}$/), // country code + 7-15 digits
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/) // only accepts YYYY-MM-DD
+    .refine(isRealDate, 'not a real date'),
+});
+
+// { email: 'randomstring', phone: 1234567, date: '2025-11-05' }
+//   -> issues on email (bad format) and phone (not a string)
+//
+// { email: 'test@test.com', phone: '1234567', date: '2025-11-05' } -> OK
+```
+
 ## Semantic Validation
 
 The type is right and the syntax is right, but does the value **make sense in the real world?** Semantic checks encode domain logic:
@@ -561,6 +647,25 @@ class Profile(BaseModel):
 # Profile(dateOfBirth="1995-06-12", age=43) -> OK
 ```
 
+semantic.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+const Profile = z.object({
+  dateOfBirth: z.coerce
+    .date()
+    .refine((d) => d <= new Date(), 'date of birth cannot be in the future'),
+  age: z.number().int().min(1).max(120), // 430 -> must be <= 120
+});
+
+// { dateOfBirth: <any future date>, age: 43 }
+//   -> dateOfBirth: date of birth cannot be in the future
+// { dateOfBirth: '1995-06-12', age: 430 }
+//   -> age: over the maximum of 120
+// { dateOfBirth: '1995-06-12', age: 43 } -> OK
+```
+
 ## Complex / Dependent Validation
 
 The most powerful flavor: a field's rules depend on **other fields**. The pipeline can encode arbitrary cross-field logic:
@@ -653,6 +758,44 @@ class Signup(BaseModel):
 #        married=False)
 #   -> password: String should have at least 8 characters
 #   -> Value error, passwords don't match
+```
+
+complex.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+const Signup = z
+  .object({
+    password: z.string().min(8),
+    passwordConfirmation: z.string(),
+    married: z.boolean(),
+    partner: z.string().optional(),
+  })
+  // superRefine runs once all fields are parsed,
+  // so it can compare them against each other.
+  .superRefine((data, ctx) => {
+    if (data.password !== data.passwordConfirmation) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['passwordConfirmation'],
+        message: "passwords don't match",
+      });
+    }
+
+    if (data.married && !data.partner) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['partner'],
+        message: 'partner name is required when married is true',
+      });
+    }
+  });
+
+// { password: 'longenough', passwordConfirmation: 'another', married: false }
+//   -> passwordConfirmation: passwords don't match
+// { password: 'longenough', passwordConfirmation: 'longenough', married: true }
+//   -> partner: partner name is required when married is true
 ```
 
 <Diagram>
@@ -749,6 +892,29 @@ class Pagination(BaseModel):
 #   -> page: Input should be a valid integer
 ```
 
+pagination.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+const Pagination = z.object({
+  // z.coerce turns the incoming string "2" into the number 2
+  // (transform), THEN gt/lt run (validate): both steps in one
+  // schema, in the right order.
+  page: z.coerce.number().int().gt(0).lt(500),
+  limit: z.coerce.number().int().gt(0).lt(10_000),
+});
+
+// request: /bookmarks?page=2&limit=20
+// (both values arrive as strings)
+//
+// Pagination.parse({ page: '2', limit: '20' })
+//   -> { page: 2, limit: 20 }   // real numbers
+//
+// { page: '0', limit: '20' }    -> page: must be greater than 0
+// { page: 'abc', limit: '20' }  -> page: not a number
+```
+
 ## Transformation as Normalization
 
 Transformation also _cleans up_ data after it validates, reshaping it into what the service layer prefers. The server quietly normalizes the payload before doing anything with it:
@@ -819,6 +985,25 @@ class Contact(BaseModel):
 
 # Contact(email="Test@TEST.com", phone="1234567")
 #   -> email="test@test.com", phone="+1234567"
+```
+
+normalize.jsJavaScript
+
+```js
+import { z } from 'zod';
+
+const Contact = z.object({
+  // trim + lowercase run first, then the format check
+  email: z.string().trim().toLowerCase().email(),
+  // whatever transform returns REPLACES the incoming value
+  phone: z
+    .string()
+    .trim()
+    .transform((v) => (v.startsWith('+') ? v : `+${v}`)),
+});
+
+// Contact.parse({ email: 'Test@TEST.com', phone: '1234567' })
+//   -> { email: 'test@test.com', phone: '+1234567' }
 ```
 
 ## One Combined Pipeline
@@ -977,6 +1162,52 @@ def create_book_endpoint(body: CreateBook) -> Book:
             status_code=500, detail="could not create book")
 
 # run:  uvicorn main:app --reload
+```
+
+main.jsJavaScript
+
+```js
+import express from 'express';
+import { z } from 'zod';
+
+const app = express();
+app.use(express.json());
+
+// ---- schema (the gate) ----
+const CreateBook = z.object({
+  name: z.string().trim().min(5).max(100), // normalize, then validate
+});
+
+// ---- service + repository (sketched) ----
+const createBook = async (name) => {
+  // service logic ... repository INSERT ... then:
+  return { id: 1, name };
+};
+
+// ---- CONTROLLER ----
+app.post('/api/books', async (req, res) => {
+  // The GATE. A bad payload stops here, so the DB is never
+  // touched and a client mistake never shows up as a 500.
+  const result = CreateBook.safeParse(req.body);
+
+  if (!result.success) {
+    return res.status(400).json({
+      errors: result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+    });
+  }
+
+  try {
+    const book = await createBook(result.data.name); // service -> repo
+    return res.status(201).json(book);
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ error: 'could not create book' });
+  }
+});
+
+app.listen(8080);
+
+// run:  node main.js
 ```
 
 <Callout type="info">

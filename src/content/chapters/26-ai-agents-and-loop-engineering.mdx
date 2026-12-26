@@ -213,6 +213,86 @@ func (a *Agent) Run(ctx context.Context, prompt string) (string, error) {
 }
 ```
 
+```js title="agent.js / Node 20+ + LangGraph.js"
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages';
+import { tool } from '@langchain/core/tools';
+import { Annotation, END, MessagesAnnotation, START, StateGraph } from '@langchain/langgraph';
+import { ChatOpenAI } from '@langchain/openai';
+import { z } from 'zod';
+
+const AgentState = Annotation.Root({
+  ...MessagesAnnotation.spec,
+  userId: Annotation(),
+  tenantId: Annotation(),
+  steps: Annotation(),
+});
+
+const getOrder = tool(
+  // Production code must query through a repository that applies tenant scope.
+  async ({ orderId }) => ({ orderId, status: 'shipped', eta: '2026-09-21' }),
+  {
+    name: 'get_order',
+    description: 'Read an order visible to the authenticated tenant.',
+    schema: z.object({ orderId: z.string() }),
+  }
+);
+
+const model = new ChatOpenAI({ model: 'gpt-4.1-mini', temperature: 0 }).bindTools([getOrder]);
+
+const callModel = async (state) => {
+  const response = await model.invoke([
+    new SystemMessage(
+      'You are a support agent. Use tools for facts. ' +
+      'Never invent order status. Keep the answer concise.'
+    ),
+    ...state.messages,
+  ]);
+
+  return { messages: [response], steps: state.steps + 1 };
+};
+
+const runTools = async (state) => {
+  const last = state.messages.at(-1);
+  const messages = [];
+
+  for (const call of last.tool_calls) {
+    if (call.name === 'get_order') {
+      const result = await getOrder.invoke(call.args);
+      messages.push(new ToolMessage({
+        content: JSON.stringify(result),
+        tool_call_id: call.id,
+      }));
+    }
+  }
+
+  return { messages };
+};
+
+const routeAfterModel = (state) => {
+  const last = state.messages.at(-1);
+  const wantsTool = last instanceof AIMessage && last.tool_calls?.length > 0;
+
+  return wantsTool && state.steps < 4 ? 'tools' : 'done';
+};
+
+const agent = new StateGraph(AgentState)
+  .addNode('model', callModel)
+  .addNode('tools', runTools)
+  .addEdge(START, 'model')
+  .addConditionalEdges('model', routeAfterModel, { tools: 'tools', done: END })
+  .addEdge('tools', 'model')
+  .compile();
+
+const result = await agent.invoke({
+  messages: [new HumanMessage('Where is order A-42?')],
+  userId: 'user-7',
+  tenantId: 'tenant-3',
+  steps: 0,
+});
+
+console.log(result.messages.at(-1).content);
+```
+
 The important detail is that `executeAllowlistedTool` is ordinary Go code. It parses the model's JSON arguments, checks identity and tenant scope, performs the repository operation, and returns a bounded result. The model never gets a database handle or a generic function runner.
 
 The graph is explicit. `model` proposes either a final response or a tool call. `tools` executes only the calls that the backend recognizes. `route_after_model` decides whether to continue or finish, and the step limit prevents an accidental infinite loop.
@@ -284,6 +364,30 @@ def request_refund(request: RefundRequest) -> dict:
     }
 ```
 
+```js title="tools.js / the same boundary with zod"
+import { tool } from '@langchain/core/tools';
+import { z } from 'zod';
+
+const requestRefund = tool(
+  // The real service re-checks auth, tenant, order ownership and state here.
+  // The idempotency key makes a retry safe.
+  async ({ orderId }) => ({
+    status: 'pending_approval',
+    orderId,
+    approvalRequired: true,
+  }),
+  {
+    name: 'request_refund',
+    description: 'Create a refund request; never directly issue money.',
+    schema: z.object({
+      orderId: z.string().regex(/^[A-Z]-[0-9]+$/),
+      reason: z.string().min(5).max(300),
+      idempotencyKey: z.string(),
+    }),
+  }
+);
+```
+
 The model can propose a refund, but it cannot bypass the approval state. This is a general pattern:
 
 | Tool class | Example | Default policy |
@@ -335,6 +439,32 @@ workflow.add_edge("verify", END)
 sequential_agent = workflow.compile()
 ```
 
+```js title="sequential_workflow.js"
+import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
+
+const ReportState = Annotation.Root({
+  request: Annotation(),
+  facts: Annotation(),
+  draft: Annotation(),
+  answer: Annotation(),
+});
+
+const retrieve = () => ({ facts: 'facts retrieved from the authorized knowledge service' });
+const writeDraft = (state) => ({ draft: `Draft based on ${state.facts} for ${state.request}` });
+const verify = (state) => ({ answer: `${state.draft} [verified against retrieved facts]` });
+
+// LangGraph.js wants node names that differ from the state keys, hence write_draft
+const sequentialAgent = new StateGraph(ReportState)
+  .addNode('retrieve', retrieve)
+  .addNode('write_draft', writeDraft)
+  .addNode('verify', verify)
+  .addEdge(START, 'retrieve')
+  .addEdge('retrieve', 'write_draft')
+  .addEdge('write_draft', 'verify')
+  .addEdge('verify', END)
+  .compile();
+```
+
 A **non-sequential** workflow branches when the state makes different paths useful. The model may classify the request, but the graph owns the routing. For example, a billing question can go to billing retrieval while a technical question goes to documentation retrieval; both paths can converge on a verifier.
 
 ```python title="conditional_workflow.py"
@@ -383,6 +513,40 @@ workflow.add_edge("billing", "answer")
 workflow.add_edge("technical", "answer")
 workflow.add_edge("answer", END)
 non_sequential_agent = workflow.compile()
+```
+
+```js title="conditional_workflow.js"
+import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
+
+const RequestState = Annotation.Root({
+  request: Annotation(),
+  category: Annotation(),
+  context: Annotation(),
+  answer: Annotation(),
+});
+
+const classify = (state) => ({
+  category: state.request.toLowerCase().includes('invoice') ? 'billing' : 'technical',
+});
+
+// Anything unexpected falls back to technical
+const route = (state) => (state.category === 'billing' ? 'billing' : 'technical');
+
+const billing = () => ({ context: 'billing records retrieved through the billing service' });
+const technical = () => ({ context: 'versioned technical documentation retrieved' });
+const respond = (state) => ({ answer: `Answer using: ${state.context}` });
+
+const nonSequentialAgent = new StateGraph(RequestState)
+  .addNode('classify', classify)
+  .addNode('billing', billing)
+  .addNode('technical', technical)
+  .addNode('respond', respond)
+  .addEdge(START, 'classify')
+  .addConditionalEdges('classify', route, { billing: 'billing', technical: 'technical' })
+  .addEdge('billing', 'respond')
+  .addEdge('technical', 'respond')
+  .addEdge('respond', END)
+  .compile();
 ```
 
 Non-sequential does not mean uncontrolled. Every branch should have a known destination, a fallback, and a test. If the decision is deterministic, use ordinary code instead of paying for an LLM call.
@@ -462,6 +626,44 @@ async def create_agent_run(request: AgentRequest, user=Depends(current_user)):
     return {"run_id": run.id, "status": run.status, "poll_url": f"/agent-runs/{run.id}"}
 ```
 
+```js title="routes.js / Express boundary"
+import express from 'express';
+import { z } from 'zod';
+
+const router = express.Router();
+
+const AgentRequest = z.object({
+  prompt: z.string().min(1).max(4000),
+  idempotencyKey: z.string().min(8).max(100),
+});
+
+router.post('/agent-runs', currentUser, async (req, res) => {
+  if (!req.user.canUseAgent) {
+    return res.status(403).json({ error: 'agent access is disabled' });
+  }
+
+  const body = AgentRequest.safeParse(req.body);
+
+  if (!body.success) {
+    return res.status(400).json({ error: 'invalid prompt or idempotency key' });
+  }
+
+  const run = await runRepository.createIfAbsent({
+    userId: req.user.id,
+    tenantId: req.user.tenantId,
+    ...body.data,
+  });
+
+  await queue.publish('agent.run.requested', { runId: run.id });
+
+  return res.status(202).json({
+    runId: run.id,
+    status: run.status,
+    pollUrl: `/agent-runs/${run.id}`,
+  });
+});
+```
+
 A worker can resume the graph from a checkpoint. Persist at least the run id, user and tenant ids, current state, status, step count, model usage, tool calls, errors, and timestamps. Do not persist secrets or raw sensitive prompts without a retention policy.
 
 ```python title="worker.py / bounded execution"
@@ -487,6 +689,42 @@ async def handle_agent_run(run_id: str) -> None:
     except Exception:
         await run_repository.mark_failed(run_id, code="agent_execution_failed")
         raise
+```
+
+```js title="worker.js / bounded execution"
+const handleAgentRun = async (runId) => {
+  const run = await runRepository.get(runId);
+
+  if (['succeeded', 'failed', 'cancelled'].includes(run.status)) {
+    return;
+  }
+
+  await runRepository.markRunning(runId);
+
+  const signal = AbortSignal.timeout(45_000);
+
+  try {
+    const result = await agent.invoke(
+      {
+        messages: [new HumanMessage(run.prompt)],
+        userId: run.userId,
+        tenantId: run.tenantId,
+        steps: run.steps,
+      },
+      { configurable: { thread_id: run.id }, signal }
+    );
+
+    await runRepository.markSucceeded(runId, result);
+  } catch (error) {
+    if (signal.aborted) {
+      await runRepository.markFailed(runId, 'agent_deadline_exceeded');
+      return;
+    }
+
+    await runRepository.markFailed(runId, 'agent_execution_failed');
+    throw error;
+  }
+};
 ```
 
 The queue gives the backend normal operational properties: retries, visibility timeouts, dead-letter handling, concurrency limits, and a place to cancel work. The agent is a worker workload, not a privileged replacement for the backend.

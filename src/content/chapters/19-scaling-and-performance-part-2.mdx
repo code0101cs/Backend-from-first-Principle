@@ -730,6 +730,38 @@ func init() {
 http.Handle("/metrics", promhttp.Handler())
 ```
 
+```js title="metrics.js / Node 20+ + prom-client"
+import express from 'express';
+import client from 'prom-client';
+
+const app = express();
+
+const requestDuration = new client.Histogram({
+  name: 'http_request_duration_seconds',
+  help: 'Duration of HTTP requests',
+  labelNames: ['method', 'path', 'status'],
+});
+
+// Time every request
+app.use((req, res, next) => {
+  const end = requestDuration.startTimer({ method: req.method });
+
+  res.on('finish', () => {
+    // the route PATTERN (/users/:id), not the raw URL, or every id becomes a new series
+    end({ path: req.route?.path ?? 'unmatched', status: res.statusCode });
+  });
+
+  next();
+});
+
+// Expose /metrics for Prometheus to scrape
+// Visualize in Grafana: p50, p90, p99 latency per endpoint
+app.get('/metrics', async (req, res) => {
+  res.set('Content-Type', client.register.contentType);
+  res.end(await client.register.metrics());
+});
+```
+
 ### 5. Performance is a mindset
 
 Scaling is not a one-time project. It's an ongoing practice, you build systems, watch them struggle under real traffic, optimize what matters, and learn what doesn't. Over time, through trial and error, you develop an intuition for where bottlenecks hide and which solutions actually move the needle. Your job isn't to predict every failure, it's to build systems that handle failures gracefully and to develop the diagnostic skills to resolve them quickly when they occur.

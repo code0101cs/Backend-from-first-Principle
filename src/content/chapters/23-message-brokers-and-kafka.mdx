@@ -178,6 +178,36 @@ p.produce(
 p.flush()                          # block until queued messages are delivered
 ```
 
+JavaScript
+
+```js
+// Using kafkajs (pure JS). @confluentinc/kafka-javascript wraps librdkafka.
+import { Kafka, CompressionTypes } from 'kafkajs';
+
+const kafka = new Kafka({ clientId: 'shop', brokers: ['localhost:9092'] });
+const producer = kafka.producer({
+  idempotent: true, // no duplicates on producer retry (sec 9)
+  maxInFlightRequests: 1,
+});
+
+await producer.connect();
+
+// The KEY decides the partition -> all events for one order stay ordered (sec 4, sec 10).
+const [report] = await producer.send({
+  topic: 'orders',
+  acks: -1, // durability: leader + in-sync replicas (sec 5)
+  compression: CompressionTypes.GZIP,
+  messages: [
+    { key: 'order-42', value: JSON.stringify({ event: 'placed', amount: 1999 }) },
+  ],
+});
+
+// send() resolves once the brokers acked, and throws if delivery failed
+console.log(`delivered to ${report.topicName}[${report.partition}]@${report.baseOffset}`);
+
+await producer.disconnect();
+```
+
 No key = round-robin = no ordering
 
 If you don't set a key, records are spread across partitions (round-robin / sticky), maximizing parallelism but giving up any ordering relationship between them. That's fine for independent events; it's a bug if those events needed to stay ordered (all updates to one account, say). **Key by your ordering/entity boundary**: usually the entity ID, whenever order matters (sec 10).
@@ -236,6 +266,35 @@ try:
         c.commit(msg)                      # ...THEN commit the offset (at-least-once, sec 9)
 finally:
     c.close()                              # leave the group cleanly -> triggers a rebalance
+```
+
+JavaScript
+
+```js
+import { Kafka } from 'kafkajs';
+
+const kafka = new Kafka({ clientId: 'billing', brokers: ['localhost:9092'] });
+const consumer = kafka.consumer({ groupId: 'billing' }); // the consumer GROUP, scale by adding instances
+
+await consumer.connect();
+await consumer.subscribe({
+  topics: ['orders'],
+  fromBeginning: true, // where to start if no committed offset (sec 8)
+});
+
+await consumer.run({
+  autoCommit: false, // commit manually for at-least-once (sec 9)
+  eachMessage: async ({ topic, partition, message }) => {
+    await process(message.value); // do the work FIRST...
+
+    // ...THEN commit the offset. Kafka wants the NEXT one to read, hence + 1.
+    const offset = (BigInt(message.offset) + 1n).toString();
+    await consumer.commitOffsets([{ topic, partition, offset }]);
+  },
+});
+
+// leave the group cleanly -> triggers a rebalance
+globalThis.process.once('SIGTERM', () => consumer.disconnect());
 ```
 
 Partitions cap your parallelism

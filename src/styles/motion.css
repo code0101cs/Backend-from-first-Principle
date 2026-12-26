@@ -1,0 +1,43 @@
+/* Motion that needs no JS, plus the controls motion.js adds to diagrams. */
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(18px); }
+}
+@keyframes panel-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition { navigation: auto; }
+
+  .home .hero > * { animation: rise 600ms cubic-bezier(0.2, 0.7, 0.3, 1) backwards; }
+  .home .hero > :nth-child(2) { animation-delay: 80ms; }
+  .home .hero > :nth-child(3) { animation-delay: 160ms; }
+  .home .hero > :nth-child(n + 4) { animation-delay: 240ms; }
+
+  .prose .codeblock .code-panel.on { animation: panel-in 220ms ease-out; }
+}
+
+.flow-dot { r: 4.5px; pointer-events: none; }
+.flow-ring { fill: none; stroke-width: 1.5px; pointer-events: none; }
+
+.diagram-controls {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.diagram-controls button {
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+}
+.diagram-controls button:hover { background: var(--surface); }
+
+@media print {
+  .diagram-controls, .flow-dot, .flow-ring { display: none; }
+}

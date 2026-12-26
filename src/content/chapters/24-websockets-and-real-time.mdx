@@ -216,6 +216,34 @@ async def ws_handler(ws: WebSocket):
 # uvicorn app:app, uvicorn speaks the WebSocket protocol for you
 ```
 
+JavaScript
+
+```js
+// ws, the standard WebSocket library for Node
+import http from 'node:http';
+import { WebSocketServer } from 'ws';
+
+const server = http.createServer();
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  // guards against cross-site hijacking, DO NOT leave it open (sec 14)
+  verifyClient: ({ origin }) => origin === 'https://app.example.com',
+});
+
+// ws performs the 101 handshake (sec 4), then fires `connection`
+wss.on('connection', (ws) => {
+  ws.on('message', (msg, isBinary) => {
+    ws.send(msg, { binary: isBinary }); // echo it straight back
+  });
+
+  // without a listener, one broken connection crashes the process
+  ws.on('error', console.error);
+});
+
+server.listen(8080);
+```
+
 Go gives each connection a goroutine running a blocking read loop; Python gives each connection an async coroutine awaiting messages. Same structure, accept, loop reading, write, expressed in each language's concurrency model.
 
 The read loop and the write must be coordinated
@@ -279,6 +307,31 @@ async def run_client():
     # leaving the `async with` block sends a close frame and shuts down (sec 6)
 
 asyncio.run(run_client())
+```
+
+JavaScript
+
+```js
+import WebSocket from 'ws';
+
+// headers carry auth where the runtime allows it (sec 13);
+// browsers can't set them, but a backend client can.
+const ws = new WebSocket('wss://api.example.com/ws', {
+  headers: { Authorization: `Bearer ${token}` },
+});
+
+ws.on('open', () => {
+  ws.send(JSON.stringify({ type: 'hello' })); // send a message
+});
+
+ws.on('message', (msg) => {
+  console.log('recv:', msg.toString());
+});
+
+ws.on('error', console.error);
+ws.on('close', (code) => console.log('closed:', code)); // time to reconnect
+
+// ws.close(1000) sends a close frame and shuts down cleanly (sec 6)
 ```
 
 <Callout type="info" title="Backend client = consumer of a stream">
@@ -357,6 +410,31 @@ class Hub:
 hub = Hub()
 # (asyncio is single-threaded, so the set needs no lock; just don't mutate
 #  it while iterating, collect dead ones, remove after.)
+```
+
+JavaScript
+
+```js
+import WebSocket from 'ws';
+
+const clients = new Set(); // the active connection set
+
+const register = (ws) => {
+  clients.add(ws);
+  ws.on('close', () => clients.delete(ws)); // clean up on the way out
+};
+
+const broadcast = (message) => {
+  for (const ws of clients) {
+    // skip sockets that are still connecting or already closing
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(message); // fan out to everyone
+    }
+  }
+};
+
+// (Node runs this on one thread, so the set needs no lock, and
+//  deleting from a Set while looping over it is safe in JS.)
 ```
 
 Concurrency & cleanup are the whole game
@@ -440,6 +518,28 @@ async def ws_handler(ws: WebSocket):
         return
     await ws.accept()                              # only now complete the handshake
     await serve(ws, user)                          # messages are tied to `user`
+```
+
+JavaScript
+
+```js
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  // AUTHENTICATE FIRST, before upgrading. Reject with a normal HTTP error.
+  const { searchParams } = new URL(req.url, 'http://localhost');
+  const user = verifyJwt(searchParams.get('token')); // or read a cookie / subprotocol
+
+  if (!user) {
+    socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); // 401, no upgrade
+    return;
+  }
+
+  // Only now perform the upgrade; attach the identity to the connection.
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    serve(ws, user); // every message from this conn is now tied to `user`
+  });
+});
 ```
 
 Authorize on every message, not just at connect

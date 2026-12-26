@@ -349,6 +349,55 @@ func PollQueue(ctx context.Context, client *sqs.Client, queueURL string) {
 }
 ```
 
+```js title="sqs.js / Node 20+ + AWS SDK v3"
+import {
+  SQSClient,
+  SendMessageCommand,
+  ReceiveMessageCommand,
+  DeleteMessageCommand,
+} from '@aws-sdk/client-sqs';
+
+const client = new SQSClient({});
+
+// -- PRODUCER ------------------------------------------
+const enqueueEmailTask = (queueUrl, payload) => {
+  return client.send(new SendMessageCommand({
+    QueueUrl: queueUrl,
+    MessageBody: JSON.stringify(payload),
+    // For FIFO queue: add MessageGroupId + MessageDeduplicationId
+    // MessageGroupId: 'email-group',
+    // MessageDeduplicationId: payload.userId,
+  }));
+};
+
+// -- CONSUMER ------------------------------------------
+const pollQueue = async (queueUrl) => {
+  while (true) {
+    const { Messages = [] } = await client.send(new ReceiveMessageCommand({
+      QueueUrl: queueUrl,
+      MaxNumberOfMessages: 10, // batch up to 10
+      WaitTimeSeconds: 20, // long-polling reduces empty receives
+      VisibilityTimeout: 60, // 60s to process before redelivery
+    }));
+
+    for (const msg of Messages) {
+      try {
+        await processMessage(msg);
+
+        // ACK: delete from queue on success
+        await client.send(new DeleteMessageCommand({
+          QueueUrl: queueUrl,
+          ReceiptHandle: msg.ReceiptHandle, // unique handle per receive
+        }));
+      } catch (error) {
+        // Not deleted: visibility timeout expires, SQS redelivers
+        console.error(error);
+      }
+    }
+  }
+};
+```
+
 <Callout type="info" title="Standard Queue + Idempotency">
 Because Standard SQS delivers at-least-once, your handlers **must be idempotent**. A message can be delivered twice in rare cases (network hiccup, AZ failover). Always design handlers to be safe to re-run. See Section 17 for idempotency patterns.
 </Callout>
